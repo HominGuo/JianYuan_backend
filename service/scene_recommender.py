@@ -261,9 +261,23 @@ class SceneRecommender:
         
         # 对大模型返回的结果校验，确保每个场景确实存在，通过查询数据库中是否有这个业务场景，
         # 去除因为幻觉生成的无效场景，且限制返回的场景数量不超过5个
-
+        validated_scenes = []
+        if recommended_scene_list:
+            db_connector = DatabaseConnector()
+            for scene in recommended_scene_list:
+                # 查询数据库中是否存在该场景
+                sql = SceneMapper.check_scene_exists_by_content()
+                result = db_connector.execute_query(sql, (scene,))
+                if result:
+                    # 场景存在，添加到验证列表
+                    validated_scenes.append(scene)
+                else:
+                    print(f"警告: 大模型生成的场景 '{scene}' 在数据库中不存在，已过滤掉")
         
-        return recommended_scene_list
+        # 限制返回的场景数量不超过5个
+        validated_scenes = validated_scenes[:5]
+        
+        return validated_scenes
 
 # 单例模式
 scene_recommender_instance = SceneRecommender()
