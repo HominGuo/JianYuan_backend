@@ -3,7 +3,7 @@ import json
 import jieba
 import re
 from mapper.db_connector import DatabaseConnector
-from mapper.db_mapper import QuestionMapper
+from mapper.db_mapper import QuestionMapper, SceneMapper
 from config import Config
 from collections import Counter
 from pymilvus import connections, Collection
@@ -123,11 +123,15 @@ class SceneRecommender:
         
         还有一些用户相似查询和业务场景的历史记录，可以参考:
         {history_records}
-
-        重点：请你严格按照以下格式输出返回一个json格式的结果，不要返回其他任何别的内容,返回的场景必须是候选业务场景里面的,且数量在5-10个之间。
+        
+        现在有要求如下，请你严格遵守每一个要求：
+        1. 返回的场景必须是候选业务场景里面的。
+        2. 返回的场景数量在5-10个之间。
+        3. 返回的格式必须是一个json，且格式必须如下：
         {{
           "最佳匹配业务场景列表":"业务场景1，业务场景2，业务场景3，业务场景4，业务场景5....",
         }}
+        4. 请不要返回其他任何无关内容。
         """
         try:
             max_retries = 10
@@ -254,6 +258,11 @@ class SceneRecommender:
             return []
 
         recommended_scene_list = self._llm_recommend(query, candidates, model=model, history_records=history_records)
+        
+        # 对大模型返回的结果校验，确保每个场景确实存在，通过查询数据库中是否有这个业务场景，
+        # 去除因为幻觉生成的无效场景，且限制返回的场景数量不超过5个
+
+        
         return recommended_scene_list
 
 # 单例模式

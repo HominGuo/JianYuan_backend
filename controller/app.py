@@ -17,6 +17,8 @@ import bcrypt
 import jwt
 import time
 import logging
+import pymysql
+
 
 app = FastAPI(title="Mock Backend", version="0.1.0")
 
@@ -87,7 +89,7 @@ def get_current_user(
 
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         cur.execute(
             "SELECT id, username, role, created_at, updated_at FROM users WHERE id=%s",
             (user_id,),
@@ -131,7 +133,7 @@ def register(body: UserRegisterReq):
 
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
 
         # 1) 检查是否已存在
         cur.execute("SELECT id FROM users WHERE username=%s", (username,))
@@ -180,7 +182,7 @@ def login(body: UserLoginReq):
 
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         cur.execute(
             "SELECT id, username, password_hash, role FROM users WHERE username=%s",
             (username,),
@@ -377,7 +379,7 @@ def suggest(q: str = Query(""), limit: int = Query(8)) -> dict:
 
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         
         # 对每个过滤后的分词进行关键词检索
         all_results = []
@@ -414,7 +416,7 @@ def post_message(m: MessageIn) -> Dict[str, Any]:
 
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
 
         # A) 无 chat_id -> 创建会话（标题来自首条 user 消息）
         chat_id = m.chat_id
@@ -460,7 +462,7 @@ def list_chats(current_user: dict = Depends(get_current_user)) -> Dict[str, Any]
 
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         cur.execute(ChatMapper.list_chats(user_id), (user_id,))
         return {"code": 200, "data": cur.fetchall()}
     finally:
@@ -475,7 +477,7 @@ def list_messages(
 ) -> Dict[str, Any]:
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
 
         # 先确认这个 chat 属于当前用户（可在 ChatMapper 里实现）
         cur.execute("SELECT 1 FROM chats WHERE id=%s AND user_id=%s AND deleted_at IS NULL LIMIT 1",
@@ -504,7 +506,7 @@ def rename_chat(chat_id: int, body: ChatRenameReq):
         return {"code": 400, "message": "title is empty"}
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         # 先确认存在且未删除
         cur.execute(ChatMapper.check_chat_exists(chat_id), (chat_id,))
         row = cur.fetchone()
@@ -601,7 +603,7 @@ def list_templates(
 ) -> Dict[str, Any]:
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
 
         kw = (keyword or "").strip()
         params: List[Any] = []
@@ -657,7 +659,7 @@ def list_templates_all(
     print(">>> /api/templates/all called, keyword=", keyword)
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
 
         kw = (keyword or "").strip()
         params: List[Any] = []
@@ -702,7 +704,7 @@ def list_templates_all(
 def get_template(tpl_id: str, user: dict = Depends(require_admin)) -> Dict[str, Any]:
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         cur.execute(
             QuestionMapper.get_template(),
             (tpl_id,),
@@ -857,7 +859,7 @@ milvus_connector = MilvusConnector()
 def list_rules(user: dict = Depends(require_admin)) -> Dict[str, Any]:
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         cur.execute(RuleMapper.list_rules())
         rows = cur.fetchall()
 
@@ -1132,7 +1134,7 @@ def bulk_create_rules(body: List[RuleCreate], user: dict = Depends(require_admin
 def update_rule(rule_id: int, body: RuleUpdate, user: dict = Depends(require_admin)):
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         cur.execute(RuleMapper.check_rule_exists(rule_id), (rule_id,))
         row = cur.fetchone()
         if not row:
@@ -1142,7 +1144,7 @@ def update_rule(rule_id: int, body: RuleUpdate, user: dict = Depends(require_adm
         content_json = json.dumps(body_dict, ensure_ascii=False)
 
         # 先获取旧规则的信息，以便更新场景使用计数
-        old_rule_cur = conn.cursor(dictionary=True)
+        old_rule_cur = conn.cursor(pymysql.cursors.DictCursor)
         old_rule_cur.execute("SELECT scene_content FROM rules_info WHERE id = %s", (rule_id,))
         old_rule_row = old_rule_cur.fetchone()
         
@@ -1217,7 +1219,7 @@ def update_rule(rule_id: int, body: RuleUpdate, user: dict = Depends(require_adm
 def delete_rule(rule_id: int, user: dict = Depends(require_admin),):
     conn = db()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor(pymysql.cursors.DictCursor)
         cur.execute(RuleMapper.check_rule_exists(rule_id), (rule_id,))
         row = cur.fetchone()
         if not row:
