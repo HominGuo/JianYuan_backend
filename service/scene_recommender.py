@@ -114,7 +114,7 @@ class SceneRecommender:
     def _llm_recommend(self, query: str, candidates: list, model: str, history_records: list = None):
         prompt = f"""
         你是一个智能业务场景推荐助手。
-        根据用户输入的查询，从以下候选业务场景中选择最相关的5-10个场景。
+        现在请你根据用户输入的查询，从以下候选业务场景中选择最相关的场景。
 
         用户查询: "{query}"
 
