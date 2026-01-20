@@ -368,44 +368,86 @@ def suggest(q: str = Query(""), limit: int = Query(8)) -> dict:
     # 过滤停用词
     filtered_tokens = [token for token in query_tokens if token.strip() and token not in STOP_WORDS]
     print(f"过滤停用词后结果: {filtered_tokens}")
-    
+
     # 如果过滤后没有有效分词，使用原始关键词
     if not filtered_tokens:
-        # 用空格切 term；如果没有空格，就一个 term
         terms = [t for t in re.split(r"\s+", kw_raw) if t]
         if not terms:
             terms = [kw_raw]
         filtered_tokens = terms
 
-    conn = db()
+    conn = None
     try:
+        conn = db()
         cur = conn.cursor(pymysql.cursors.DictCursor)
-        
-        # 对每个过滤后的分词进行关键词检索
-        all_results = []
-        for token in filtered_tokens:
-            if _has_fulltext_on_question_info(conn):
-                # FULLTEXT 布尔模式：+term*
-                boolean_expr = f"+{token}*"
-                sql = QuestionMapper.suggest_with_fulltext(boolean_expr, token, 100)  # 限制单个token的结果数量
-                cur.execute(sql, (boolean_expr, token, 100))
-            else:
-                # 回退：LIKE '%term%'（大小写不敏感用 LOWER）
-                sql = QuestionMapper.suggest_with_like(1, token, 100)  # 1个term
-                cur.execute(sql, (f"%{token.lower()}%", token, 100))
 
-            rows = cur.fetchall() or []
-            all_results.extend([r["question"] or "" for r in rows])
-        
-        # 统计每个结果出现的次数
-        result_counter = Counter(all_results)
-        
-        # 按出现次数排序，返回前limit个（如果大于10个）
-        sorted_results = [question for question, count in result_counter.most_common(limit)]
-        
+        # ========== 2. 核心优化1：合并查询，避免循环执行SQL ==========
+        # 生成匹配条件：question LIKE %token%（所有token）
+        token_conditions = " OR ".join([f"question LIKE %s" for _ in filtered_tokens])
+        # 生成参数：所有token的模糊匹配值（小写）
+        sql_params = [f"%{token.lower()}%" for token in filtered_tokens]
+
+        # 关键：查询时计算「匹配得分」，优先展示有上下文的结果
+        sql = f"""
+               SELECT 
+                   question,
+                   -- 得分规则（核心）：
+                   -- 1. 排除纯关键词（如仅“加班”）：得0分
+                   -- 2. 关键词前后有字符（如“保洁加班”“加班打车”）：得2分
+                   -- 3. 仅关键词+少量字符（如“加班费”）：得1分
+                   CASE 
+                       WHEN question = %s THEN 0  -- 纯关键词，得分最低
+                       WHEN question LIKE %s OR question LIKE %s THEN 2  -- 关键词前后有字符
+                       ELSE 1  -- 其他包含关键词的情况（如“加班费”）
+                   END AS match_score
+               FROM question
+               WHERE {token_conditions}
+               LIMIT 100;  -- 先获取足够多的候选结果
+           """
+        # SQL参数补充：纯关键词、关键词前缀匹配（%关键词）、关键词后缀匹配（关键词%）
+        core_token = filtered_tokens[0].lower()  # 取核心关键词（如“加班”）
+        sql_params.extend([core_token, f"%{core_token}", f"{core_token}%"])
+
+        cur.execute(sql, sql_params)
+        rows = cur.fetchall() or []
+
+        # ========== 3. 核心优化2：按「得分+出现次数」排序 ==========
+        # 第一步：按match_score分组统计，同时记录最高得分
+        score_counter = {}
+        for row in rows:
+            question = row["question"] or ""
+            score = row["match_score"]
+            if question in score_counter:
+                # 保留最高得分，同时计数+1
+                score_counter[question]["count"] += 1
+                if score > score_counter[question]["score"]:
+                    score_counter[question]["score"] = score
+            else:
+                score_counter[question] = {
+                    "score": score,
+                    "count": 1
+                }
+
+        # 第二步：排序规则（优先得分，再按出现次数）
+        # 得分高（2分）的先出，同得分按出现次数排序
+        sorted_items = sorted(
+            score_counter.items(),
+            key=lambda x: (x[1]["score"], x[1]["count"]),
+            reverse=True
+        )
+
+        # 第三步：提取前limit个结果
+        sorted_results = [item[0] for item in sorted_items[:limit]]
+
         return {"code": 200, "data": sorted_results}
+
+    except Exception as e:
+        # 增加异常处理，保证连接关闭
+        print(f"搜索出错：{str(e)}")
+        return {"code": 500, "data": [], "msg": "搜索失败"}
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 # ---------- 消息持久化：发送消息（可能新建会话） ----------
