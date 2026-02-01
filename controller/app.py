@@ -348,28 +348,30 @@ def _has_fulltext_on_question_info(conn) -> bool:
 
 
 @app.get("/api/suggest")
-def suggest(q: str = Query(""), limit: int = Query(8)) -> dict:
+def suggest(q: str = Query(""), limit: int = Query(8)) -> Dict:
     kw_raw = (q or "").strip()
     if not kw_raw:
         return {"code": 200, "data": []}
 
-    # 规范化 limit
+    # 规范化 limit：1~15之间
     try:
         limit = int(limit)
     except Exception:
         limit = 8
-    limit = max(1, min(limit, 10))  # 修改默认限制为10，因为要返回出现次数最多的前10个
+    limit = max(1, min(limit, 10))  # 限制最大15条
+    # 计算每类需要取的数量：各占一半，向下取整
+    half_limit = limit // 2
+    # 备用：如果其中一类不足，另一类补充（比如%加班只有3条，加班%则取limit-3=5条）
 
-    # 对用户问题进行分词
+    # 分词+过滤停用词
     print("对查询进行分词以进行关键词检索...")
     query_tokens = list(jieba.cut_for_search(kw_raw))
     print(f"原始分词结果: {query_tokens}")
 
-    # 过滤停用词
     filtered_tokens = [token for token in query_tokens if token.strip() and token not in STOP_WORDS]
     print(f"过滤停用词后结果: {filtered_tokens}")
 
-    # 如果过滤后没有有效分词，使用原始关键词
+    # 如果过滤后无有效分词，使用原始关键词
     if not filtered_tokens:
         terms = [t for t in re.split(r"\s+", kw_raw) if t]
         if not terms:
@@ -380,74 +382,67 @@ def suggest(q: str = Query(""), limit: int = Query(8)) -> dict:
     try:
         conn = db()
         cur = conn.cursor(pymysql.cursors.DictCursor)
+        core_token = filtered_tokens[0].lower()  # 核心关键词（如“加班”）
 
-        # ========== 2. 核心优化1：合并查询，避免循环执行SQL ==========
-        # 生成匹配条件：question LIKE %token%（所有token）
-        token_conditions = " OR ".join([f"question LIKE %s" for _ in filtered_tokens])
-        # 生成参数：所有token的模糊匹配值（小写）
-        sql_params = [f"%{token.lower()}%" for token in filtered_tokens]
+        # ========== 1. 分别查询两类结果：%加班（xx加班） 和 加班%（加班xx） ==========
+        # 1.1 查询 %加班（关键词结尾，xx加班）的结果
+        # 1.1 查询 %加班（包含加班且不以加班开头，即xx加班）的结果
+        suffix_sql = """
+            SELECT DISTINCT question 
+            FROM question_info 
+            WHERE question LIKE %s AND NOT question LIKE %s 
+            ORDER BY LENGTH(question) ASC
+            LIMIT %s;
+        """
+        # 参数：%加班%（包含加班）、加班%（以加班开头，要排除）、候选数量
+        suffix_params = [f"%{core_token}%", f"{core_token}%", limit * 2]
+        cur.execute(suffix_sql, suffix_params)
+        suffix_matches = [row["question"] for row in cur.fetchall() or []]
+        print(f"【xx加班】匹配结果（按长度排序）：{suffix_matches}")
 
-        # 关键：查询时计算「匹配得分」，优先展示有上下文的结果
-        sql = f"""
-               SELECT 
-                   question,
-                   -- 得分规则（核心）：
-                   -- 1. 排除纯关键词（如仅“加班”）：得0分
-                   -- 2. 关键词前后有字符（如“保洁加班”“加班打车”）：得2分
-                   -- 3. 仅关键词+少量字符（如“加班费”）：得1分
-                   CASE 
-                       WHEN question = %s THEN 0  -- 纯关键词，得分最低
-                       WHEN question LIKE %s OR question LIKE %s THEN 2  -- 关键词前后有字符
-                       ELSE 1  -- 其他包含关键词的情况（如“加班费”）
-                   END AS match_score
-               FROM question
-               WHERE {token_conditions}
-               LIMIT 100;  -- 先获取足够多的候选结果
-           """
-        # SQL参数补充：纯关键词、关键词前缀匹配（%关键词）、关键词后缀匹配（关键词%）
-        core_token = filtered_tokens[0].lower()  # 取核心关键词（如“加班”）
-        sql_params.extend([core_token, f"%{core_token}", f"{core_token}%"])
+        # 1.2 查询 加班%（以加班开头，即加班xx）的结果
+        prefix_sql = """
+            SELECT DISTINCT question 
+            FROM question_info 
+            WHERE question LIKE %s 
+            ORDER BY LENGTH(question) ASC
+            LIMIT %s;
+        """
+        prefix_params = [f"{core_token}%", limit * 2]
+        cur.execute(prefix_sql, prefix_params)
+        prefix_matches = [row["question"] for row in cur.fetchall() or []]
+        print(f"【加班xx】匹配结果（按长度排序）：{prefix_matches}")
 
-        cur.execute(sql, sql_params)
-        rows = cur.fetchall() or []
+        # ========== 2. 按规则筛选结果：各取一半，不足则补 ==========
+        # 2.1 取%加班的前N条（N=half_limit，不足则取全部）
+        suffix_selected = suffix_matches[:half_limit]
+        # 2.2 计算加班%需要取的数量：总limit - 已选的%加班数量
+        prefix_need = limit - len(suffix_selected)
+        prefix_selected = prefix_matches[:prefix_need]
 
-        # ========== 3. 核心优化2：按「得分+出现次数」排序 ==========
-        # 第一步：按match_score分组统计，同时记录最高得分
-        score_counter = {}
-        for row in rows:
-            question = row["question"] or ""
-            score = row["match_score"]
-            if question in score_counter:
-                # 保留最高得分，同时计数+1
-                score_counter[question]["count"] += 1
-                if score > score_counter[question]["score"]:
-                    score_counter[question]["score"] = score
-            else:
-                score_counter[question] = {
-                    "score": score,
-                    "count": 1
-                }
+        # ========== 3. 合并结果（%加班在前，加班%在后） ==========
+        final_results = suffix_selected + prefix_selected
+        # 最终兜底：如果总数仍不足limit，从剩余的两类结果中补充（可选）
+        # （如果不需要补充，可省略这一步）
+        if len(final_results) < limit:
+            # 取%加班剩余的结果
+            suffix_remaining = suffix_matches[half_limit:]
+            final_results += suffix_remaining[:limit - len(final_results)]
+            # 还不足则取加班%剩余的
+            if len(final_results) < limit:
+                prefix_remaining = prefix_matches[prefix_need:]
+                final_results += prefix_remaining[:limit - len(final_results)]
 
-        # 第二步：排序规则（优先得分，再按出现次数）
-        # 得分高（2分）的先出，同得分按出现次数排序
-        sorted_items = sorted(
-            score_counter.items(),
-            key=lambda x: (x[1]["score"], x[1]["count"]),
-            reverse=True
-        )
-
-        # 第三步：提取前limit个结果
-        sorted_results = [item[0] for item in sorted_items[:limit]]
-
-        return {"code": 200, "data": sorted_results}
+        print(f"最终返回结果：{final_results}")
+        return {"code": 200, "data": final_results}
 
     except Exception as e:
-        # 增加异常处理，保证连接关闭
-        print(f"搜索出错：{str(e)}")
+        print(f"搜索出错：{str(e)}，关键词：{kw_raw}")
         return {"code": 500, "data": [], "msg": "搜索失败"}
     finally:
         if conn:
             conn.close()
+
 
 
 # ---------- 消息持久化：发送消息（可能新建会话） ----------
